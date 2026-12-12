@@ -35,9 +35,14 @@ interface Entry {
   id: number;
   date: string; // ISO: фактический приём (taken_at) либо плановая дата
   name: string;
+  dog_name: string;
   dose_label: string | null;
   clinic: string | null;
 }
+
+const showDogTag = computed(
+  () => selectedDogId.value == null && dogs.value.length > 1,
+);
 
 async function reload() {
   if (settings.householdId == null) return;
@@ -81,6 +86,7 @@ const classified = computed(() => {
       id: d.id,
       date: entryDate(d),
       name: d.treatment_name,
+      dog_name: d.dog_name,
       dose_label: d.dose_label,
       clinic: d.clinic,
     };
@@ -139,6 +145,15 @@ const ticks = computed(() => pageSlice(classified.value.tick, PER_PAGE_TICK));
 const hasVaccines = computed(() => classified.value.vaccine.length > 0);
 const hasWorms = computed(() => classified.value.worm.length > 0);
 const hasTicks = computed(() => classified.value.tick.length > 0);
+const vaccineLastPage = computed(() =>
+  Math.max(1, Math.ceil(classified.value.vaccine.length / PER_PAGE_VAX)),
+);
+const wormLastPage = computed(() =>
+  Math.max(1, Math.ceil(classified.value.worm.length / PER_PAGE_WORM)),
+);
+const tickLastPage = computed(() =>
+  Math.max(1, Math.ceil(classified.value.tick.length / PER_PAGE_TICK)),
+);
 
 function goPrev() {
   if (page.value > 0) page.value--;
@@ -254,6 +269,10 @@ watch(totalPages, (max) => {
           </p>
         </div>
 
+        <div v-else-if="!vaccineGroups.length" class="page-ended muted small">
+          Записи этого раздела закончились на стр. {{ vaccineLastPage }}.
+        </div>
+
         <div v-else :key="page" class="vax-groups flip-in">
           <div v-for="g in vaccineGroups" :key="g.year" class="vax-year">
             <div class="year-tab">{{ g.year }}</div>
@@ -266,7 +285,14 @@ watch(totalPages, (max) => {
 
               <div class="vax-main">
                 <strong>{{ e.name }}</strong>
-                <span v-if="e.dose_label" class="muted small">{{ e.dose_label }}</span>
+                <div class="vax-sub">
+                  <span v-if="showDogTag && e.dog_name" class="dog-tag">{{
+                    e.dog_name
+                  }}</span>
+                  <span v-if="e.dose_label" class="muted small">{{
+                    e.dose_label
+                  }}</span>
+                </div>
               </div>
 
               <!-- штамп клиники -->
@@ -291,10 +317,20 @@ watch(totalPages, (max) => {
           </div>
           <div class="ruled">
             <p v-if="!hasWorms" class="row-empty muted">Пока нет записей</p>
+            <p v-else-if="!worms.length" class="row-empty muted small">
+              Записи этого раздела закончились на стр. {{ wormLastPage }}.
+            </p>
             <div v-for="e in worms" :key="e.id" class="ruled-row">
               <span class="r-date">{{ rowDate(e.date) }}</span>
-              <span class="r-name">{{ e.name }}</span>
-              <span v-if="e.dose_label" class="r-dose muted small">{{ e.dose_label }}</span>
+              <span class="r-name">
+                {{ e.name }}
+                <span v-if="showDogTag && e.dog_name" class="dog-tag">{{
+                  e.dog_name
+                }}</span>
+              </span>
+              <span v-if="e.dose_label" class="r-dose muted small">{{
+                e.dose_label
+              }}</span>
             </div>
           </div>
 
@@ -304,10 +340,20 @@ watch(totalPages, (max) => {
           </div>
           <div class="ruled">
             <p v-if="!hasTicks" class="row-empty muted">Пока нет записей</p>
+            <p v-else-if="!ticks.length" class="row-empty muted small">
+              Записи этого раздела закончились на стр. {{ tickLastPage }}.
+            </p>
             <div v-for="e in ticks" :key="e.id" class="ruled-row">
               <span class="r-date">{{ rowDate(e.date) }}</span>
-              <span class="r-name">{{ e.name }}</span>
-              <span v-if="e.dose_label" class="r-dose muted small">{{ e.dose_label }}</span>
+              <span class="r-name">
+                {{ e.name }}
+                <span v-if="showDogTag && e.dog_name" class="dog-tag">{{
+                  e.dog_name
+                }}</span>
+              </span>
+              <span v-if="e.dose_label" class="r-dose muted small">{{
+                e.dose_label
+              }}</span>
             </div>
           </div>
         </div>
@@ -630,6 +676,30 @@ watch(totalPages, (max) => {
   font-size: 1rem;
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+.vax-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.dog-tag {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--corgi-deep);
+  background: var(--corgi-wash);
+  padding: 0.04rem 0.45rem;
+  border-radius: var(--r-pill);
+  margin-left: 0.3rem;
+  vertical-align: middle;
+}
+.vax-sub .dog-tag {
+  margin-left: 0;
+}
+.page-ended {
+  padding: 1.4rem 0.4rem;
+  font-style: italic;
 }
 .small {
   font-size: 0.82rem;

@@ -12,14 +12,15 @@
 
   /* окрас корги */
   --corgi: #e0913f;
-  --corgi-deep: #c9742b;
+  --corgi-deep: #b8621c;
+  --corgi-btn: #a35212;
   --corgi-soft: #f2c79b;
   --corgi-wash: #fbe4cb;
 
-  /* чернила */
+  /* чернила (проверено на WCAG AA поверх --surface/#fff8f0) */
   --ink: #4a342a;
-  --ink-soft: #8a7363;
-  --ink-faint: #b6a18f;
+  --ink-soft: #735c4d;
+  --ink-faint: #866e5c;
 
   /* статусы (тёплая палитра) */
   --ok: #6fa86b;
@@ -156,20 +157,30 @@ a {
   transform: none;
   box-shadow: none;
 }
+.btn:focus-visible,
+.toggle:focus-visible,
+.seg:focus-visible,
+.nav-link:focus-visible,
+.page-btn:focus-visible,
+.preset:focus-visible,
+a:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
 
 .btn-primary {
-  background: linear-gradient(140deg, var(--corgi), var(--corgi-deep));
+  background: linear-gradient(140deg, var(--corgi-deep), var(--corgi-btn));
   color: #fff;
-  box-shadow: 0 6px 16px rgba(201, 116, 43, 0.35);
+  box-shadow: 0 6px 16px rgba(163, 82, 18, 0.34);
 }
 .btn-primary:hover {
-  filter: brightness(1.04);
+  filter: brightness(1.06);
 }
 
 .btn-ok {
-  background: linear-gradient(140deg, #7cb877, var(--ok));
+  background: linear-gradient(140deg, #4b8647, #3d723a);
   color: #fff;
-  box-shadow: 0 6px 16px rgba(111, 168, 107, 0.3);
+  box-shadow: 0 6px 16px rgba(61, 114, 58, 0.28);
 }
 .btn-danger-soft {
   background: var(--danger-bg);

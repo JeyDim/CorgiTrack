@@ -159,9 +159,9 @@ const host = computed(() => {
   transform: translateX(2px);
 }
 .nav-link.active {
-  background: linear-gradient(135deg, var(--corgi), var(--corgi-deep));
+  background: linear-gradient(135deg, var(--corgi-deep), var(--corgi-btn));
   color: #fff;
-  box-shadow: 0 6px 14px rgba(201, 116, 43, 0.32);
+  box-shadow: 0 6px 14px rgba(163, 82, 18, 0.32);
 }
 .nav-ico {
   width: 1.4rem;

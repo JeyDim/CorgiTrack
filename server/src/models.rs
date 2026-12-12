@@ -1,5 +1,56 @@
-use chrono::{DateTime, NaiveTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Трёхзначное поле для PATCH-запросов: отличает «поле не передано» от «явно передан null».
+/// Используется с `#[serde(default)]`, чтобы nullable-колонки можно было реально очищать.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Value(v)),
+            None => Ok(Self::Null),
+        }
+    }
+}
+
+impl<T> PatchField<T> {
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    pub fn apply_to(self, current: Option<T>) -> Option<T> {
+        match self {
+            Self::Missing => current,
+            Self::Null => None,
+            Self::Value(v) => Some(v),
+        }
+    }
+}
+
+impl PatchField<String> {
+    /// Применить патч строкового поля: пустые и пробельные строки трактуем как очистку в None.
+    pub fn apply_trimmed(self, current: Option<String>) -> Option<String> {
+        match self {
+            Self::Missing => current,
+            Self::Null => None,
+            Self::Value(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "treatmentkind", rename_all = "lowercase")]
@@ -57,6 +108,14 @@ pub struct AppSettings {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Ответ GET/PATCH /api/v1/settings: включает `app_timezone` сервера для синхронизации UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppSettingsView {
+    #[serde(flatten)]
+    pub settings: AppSettings,
+    pub app_timezone: String,
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Household {
     pub id: i32,
@@ -101,7 +160,20 @@ pub struct Treatment {
     pub active: bool,
     /// Текущая ветклиника назначения (для прививок); снимок попадает в дозу при приёме.
     pub clinic: Option<String>,
+    /// Момент постановки назначения на паузу (NULL для активных).
+    pub paused_at: Option<DateTime<Utc>>,
+    /// Опциональная локальная дата авто-возобновления сезонного назначения.
+    pub resume_at: Option<NaiveDate>,
+    pub updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Представление назначения для API с ближайшей запланированной/напомненной дозой.
+#[derive(Debug, Clone, Serialize)]
+pub struct TreatmentView {
+    #[serde(flatten)]
+    pub treatment: Treatment,
+    pub next_due_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -127,16 +199,24 @@ pub struct Dose {
     pub original_due_at: Option<DateTime<Utc>>,
     /// Приём добавлен вручную вне расписания.
     pub unscheduled: bool,
+    /// Момент фиксации снимка назначения (NULL — доза ещё читает живое назначение).
+    pub snapshot_at: Option<DateTime<Utc>>,
+    /// Ревизия события (SEQUENCE для iCal).
+    pub sequence: i32,
+    pub updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
 
 /// Доза с уже разрешёнными данными назначения и собаки — то, что нужно для
-/// напоминаний, календаря и отчётов. Каждое поле — это «снимок дозы, иначе
-/// живое назначение» (COALESCE на уровне SQL, см. `DETAIL_SELECT`). Поэтому
-/// деталь читается даже когда назначение удалено (`dose.treatment_id` = NULL).
+/// напоминаний, календаря и отчётов. Каждое поле — это «снимок дозы (если
+/// snapshot_at IS NOT NULL), иначе живое назначение» (см. `DETAIL_SELECT`).
+/// Поэтому деталь читается даже когда назначение удалено (`dose.treatment_id` = NULL),
+/// а заполнение ранее пустых полей в treatments не меняет старые принятые дозы.
 #[derive(Debug, Clone)]
 pub struct DoseDetail {
     pub dose: Dose,
+    /// Флаг активности живого назначения (None, если назначение удалено).
+    pub treatment_active: Option<bool>,
     pub name: String,
     pub kind: Option<TreatmentKind>,
     pub category: Option<PillCategory>,

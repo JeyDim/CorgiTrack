@@ -69,7 +69,9 @@ onMounted(async () => {
 
 async function loadAppSettings() {
   try {
-    appSettings.value = await settings.api().getSettings();
+    const loaded = await settings.api().getSettings();
+    appSettings.value = loaded;
+    settings.appTimezone = loaded.app_timezone;
   } catch {
     /* молча: появится при следующем действии */
   }
@@ -278,7 +280,7 @@ async function downloadCsv() {
       <h3><Timer :size="18" /> Эскалация и напоминания</h3>
       <p class="muted small">
         Глобальные тайминги бота. Хранятся на сервере и применяются без
-        перезапуска.
+        перезапуска. Часовой пояс расписания: <strong>{{ appSettings.app_timezone }}</strong>.
       </p>
       <div class="grid grid-4">
         <div class="field">

@@ -90,11 +90,12 @@ async fn update(
 async fn delete(State(state): State<AppState>, Path(id): Path<i32>) -> AppResult<Json<Value>> {
     let mut tx = state.pool.begin().await?;
 
-    // Удаление собаки убирает её назначения и дозы целиком. Дозы удаляем явно: иначе
-    // каскад dogs → treatments оставил бы их «сиротами» (treatment_id → NULL по
-    // ON DELETE SET NULL). SET NULL предназначен только для удаления самого назначения.
+    // Удаление собаки убирает её назначения и все дозы целиком — включая уже отвязанные
+    // исторические дозы ранее удалённых назначений (у них treatment_id IS NULL, но заполнен dog_id).
     sqlx::query(
-        "DELETE FROM doses WHERE treatment_id IN (SELECT id FROM treatments WHERE dog_id = $1)",
+        "DELETE FROM doses \
+         WHERE treatment_id IN (SELECT id FROM treatments WHERE dog_id = $1) \
+            OR dog_id = $1",
     )
     .bind(id)
     .execute(&mut *tx)

@@ -18,6 +18,7 @@ import type {
   PostponeDose,
   StatusUpdate,
   Treatment,
+  TreatmentFilter,
   UpdateAppSettings,
   UpdateDog,
   UpdateMember,
@@ -152,10 +153,10 @@ export class CorgiApi {
 
   // ---- treatments ----
 
-  listTreatments(dogId?: number): Promise<Treatment[]> {
-    return this.request("GET", "/api/v1/treatments", {
-      query: { dog_id: dogId },
-    });
+  listTreatments(filter?: TreatmentFilter | number): Promise<Treatment[]> {
+    const query: Query =
+      typeof filter === "number" ? { dog_id: filter } : ((filter ?? {}) as Query);
+    return this.request("GET", "/api/v1/treatments", { query });
   }
 
   createTreatment(body: CreateTreatment): Promise<Treatment> {

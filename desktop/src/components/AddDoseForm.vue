@@ -65,14 +65,13 @@ async function load() {
   loading.value = true;
   try {
     const api = settings.api();
-    const [dogList, allTreatments, memberList] = await Promise.all([
+    const [dogList, treatmentList, memberList] = await Promise.all([
       api.listDogs(settings.householdId),
-      api.listTreatments(),
+      api.listTreatments({ household_id: settings.householdId }),
       api.listMembers(settings.householdId),
     ]);
     dogs.value = dogList;
-    const dogIds = new Set(dogList.map((d) => d.id));
-    treatments.value = allTreatments.filter((t) => dogIds.has(t.dog_id));
+    treatments.value = treatmentList;
     members.value = memberList;
     // Смена назначения сама подгрузит кандидатов (watch ниже).
     if (form.treatment_id == null) {
@@ -106,6 +105,7 @@ async function loadCandidates() {
       household_id: settings.householdId,
       treatment_id: treatmentId,
       to: new Date().toISOString(),
+      active_only: true,
     });
     if (req !== candidatesReq) return;
     candidates.value = doses
@@ -181,7 +181,7 @@ onMounted(load);
       Назначений пока нет — сначала добавьте лечение.
     </p>
 
-    <div v-else class="form">
+    <form v-else id="add-dose-form" class="form" @submit.prevent="submit">
       <div class="field">
         <label>Назначение</label>
         <select v-model.number="form.treatment_id" class="select">
@@ -263,14 +263,17 @@ onMounted(load);
         />
         <span class="hint muted">Принятый приём попадёт в Веткнигу и отчёт.</span>
       </div>
-    </div>
+    </form>
 
     <template #footer>
-      <button class="btn btn-ghost" @click="emit('close')">Отмена</button>
+      <button type="button" class="btn btn-ghost" @click="emit('close')">
+        Отмена
+      </button>
       <button
+        type="submit"
+        form="add-dose-form"
         class="btn btn-primary"
         :disabled="saving || loading || form.treatment_id == null"
-        @click="submit"
       >
         {{ saving ? "Сохраняю…" : "Добавить" }}
       </button>

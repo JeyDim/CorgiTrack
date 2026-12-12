@@ -76,11 +76,13 @@ export interface AppSettings {
   /** Период фонового шедулера напоминаний (секунды). */
   scheduler_tick_seconds: number;
   updated_at: string;
+  /** Часовой пояс сервера (`APP_TIMEZONE`), в котором считается расписание. */
+  app_timezone: string;
 }
 
 /** Частичное обновление настроек: переданы только изменяемые поля. */
 export type UpdateAppSettings = Partial<
-  Omit<AppSettings, "updated_at">
+  Omit<AppSettings, "updated_at" | "app_timezone">
 >;
 
 export interface Treatment {
@@ -99,7 +101,14 @@ export interface Treatment {
   active: boolean;
   /** Текущая ветклиника назначения (для прививок). */
   clinic: string | null;
+  /** Момент постановки на паузу (null для активных). */
+  paused_at: string | null;
+  /** Опциональная локальная дата авто-возобновления (YYYY-MM-DD). */
+  resume_at: string | null;
+  updated_at: string;
   created_at: string;
+  /** Ближайшая запланированная или напомненная доза (RFC3339), если есть. */
+  next_due_at: string | null;
 }
 
 /** Плоское представление дозы для UI (без секретного api_key). Поля назначения —
@@ -156,14 +165,40 @@ export interface CreateTreatment {
   category?: PillCategory | null;
   dose_label?: string | null;
   cycle_days: number;
-  start_at: string;
+  /** Календарная дата старта в APP_TIMEZONE (YYYY-MM-DD). Необязательна при выключенном шаблоне. */
+  start_date?: string | null;
+  /** Обратная совместимость: RFC3339-метка старта. */
+  start_at?: string | null;
   reminder_time?: string | null;
   instructions?: string | null;
   active?: boolean | null;
   clinic?: string | null;
+  /** Опциональная дата авто-возобновления (YYYY-MM-DD) при создании на паузе. */
+  resume_at?: string | null;
 }
 
-export type UpdateTreatment = Partial<Omit<CreateTreatment, "dog_id">>;
+export interface UpdateTreatment {
+  name?: string;
+  kind?: TreatmentKind;
+  category?: PillCategory | null;
+  dose_label?: string | null;
+  cycle_days?: number;
+  start_date?: string | null;
+  start_at?: string | null;
+  reminder_time?: string;
+  instructions?: string | null;
+  active?: boolean;
+  clinic?: string | null;
+  /** Дата авто-возобновления при паузе (null — очистить). */
+  resume_at?: string | null;
+  /** Дата первого приёма при ручном возобновлении (YYYY-MM-DD). */
+  resume_from?: string | null;
+}
+
+export interface TreatmentFilter {
+  dog_id?: number;
+  household_id?: number;
+}
 
 export interface StatusUpdate {
   status: DoseStatus;
@@ -194,6 +229,7 @@ export interface DoseFilter {
   from?: string;
   to?: string;
   status?: DoseStatus;
+  active_only?: boolean;
 }
 
 // ---- человекочитаемые метки (для UI) ----

@@ -64,7 +64,12 @@ CREATE TABLE IF NOT EXISTS treatments (
     -- Категория таблетки: 'tick' (от клещей) / 'worm' (от гельминтов).
     -- NULL для прививок и для старых записей (в UI трактуется как «от гельминтов»).
     category      pillcategory,
-    created_at    TIMESTAMPTZ   NOT NULL DEFAULT now()
+    paused_at     TIMESTAMPTZ,
+    resume_at     DATE,
+    updated_at    TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    created_at    TIMESTAMPTZ   NOT NULL DEFAULT now(),
+    CONSTRAINT treatments_cycle_days_pos CHECK (cycle_days >= 1),
+    CONSTRAINT treatments_name_nonempty  CHECK (length(btrim(name)) > 0)
 );
 
 CREATE TABLE IF NOT EXISTS doses (
@@ -81,7 +86,7 @@ CREATE TABLE IF NOT EXISTS doses (
     escalation_level       INTEGER     NOT NULL DEFAULT 0,
     last_escalated_at      TIMESTAMPTZ,
     taken_at               TIMESTAMPTZ,
-    confirmed_by_member_id INTEGER     REFERENCES family_members(id),
+    confirmed_by_member_id INTEGER     REFERENCES family_members(id) ON DELETE SET NULL,
     note                   TEXT,
     -- Снимок настроек назначения и собаки на момент отметки «принято» (а также при
     -- удалении назначения). Позволяет позже менять дозу/название/клинику или вовсе
@@ -106,6 +111,11 @@ CREATE TABLE IF NOT EXISTS doses (
     original_due_at        TIMESTAMPTZ,
     -- Приём добавлен вручную вне расписания (задним числом), а не сгенерирован.
     unscheduled            BOOLEAN     NOT NULL DEFAULT FALSE,
+    -- Явная метка момента фиксации снимка (NULL — доза ещё читает живое лечение).
+    snapshot_at            TIMESTAMPTZ,
+    -- Счётчик ревизий события для iCal (SEQUENCE) и отметка последнего изменения.
+    sequence               INTEGER     NOT NULL DEFAULT 0,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -135,6 +145,33 @@ ALTER TABLE doses ADD COLUMN IF NOT EXISTS household_id   INTEGER;
 -- Перенос приёма и ручные приёмы вне расписания (для старых БД).
 ALTER TABLE doses ADD COLUMN IF NOT EXISTS original_due_at TIMESTAMPTZ;
 ALTER TABLE doses ADD COLUMN IF NOT EXISTS unscheduled     BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Поля жизненного цикла лечений и ревизий/снимков доз (для старых БД).
+ALTER TABLE treatments ADD COLUMN IF NOT EXISTS paused_at  TIMESTAMPTZ;
+ALTER TABLE treatments ADD COLUMN IF NOT EXISTS resume_at  DATE;
+ALTER TABLE treatments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+ALTER TABLE doses ADD COLUMN IF NOT EXISTS snapshot_at TIMESTAMPTZ;
+ALTER TABLE doses ADD COLUMN IF NOT EXISTS sequence    INTEGER     NOT NULL DEFAULT 0;
+ALTER TABLE doses ADD COLUMN IF NOT EXISTS updated_at  TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- Ограничения целостности для treatments (идемпотентно для существующих БД).
+UPDATE treatments SET cycle_days = 1 WHERE cycle_days < 1;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'treatments_cycle_days_pos'
+    ) THEN
+        ALTER TABLE treatments
+            ADD CONSTRAINT treatments_cycle_days_pos CHECK (cycle_days >= 1);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'treatments_name_nonempty'
+    ) THEN
+        ALTER TABLE treatments
+            ADD CONSTRAINT treatments_name_nonempty CHECK (length(btrim(name)) > 0);
+    END IF;
+END$$;
 
 -- Удаление назначения не должно стирать историю приёмов: treatment_id делаем
 -- NULLABLE и пересоздаём внешний ключ как ON DELETE SET NULL (для старых БД, где
@@ -172,6 +209,34 @@ BEGIN
             ADD CONSTRAINT doses_treatment_id_fkey
             FOREIGN KEY (treatment_id) REFERENCES treatments(id) ON DELETE SET NULL;
     END IF;
+
+    -- Удаление члена семьи не должно падать по FK, если он ранее подтверждал дозы.
+    fk_name := NULL;
+    SELECT con.conname INTO fk_name
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    WHERE rel.relname = 'doses'
+      AND con.contype = 'f'
+      AND con.confrelid = 'family_members'::regclass
+      AND con.confdeltype <> 'n'
+    LIMIT 1;
+    IF fk_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE doses DROP CONSTRAINT %I', fk_name);
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint con
+        JOIN pg_class rel ON rel.oid = con.conrelid
+        WHERE rel.relname = 'doses'
+          AND con.contype = 'f'
+          AND con.confrelid = 'family_members'::regclass
+          AND con.confdeltype = 'n'
+    ) THEN
+        ALTER TABLE doses
+            ADD CONSTRAINT doses_confirmed_by_member_id_fkey
+            FOREIGN KEY (confirmed_by_member_id) REFERENCES family_members(id) ON DELETE SET NULL;
+    END IF;
 END$$;
 
 -- Разовый бэкфилл снимка для уже принятых доз (status = 'taken') из живого
@@ -197,6 +262,37 @@ WHERE doses.treatment_id = t.id
   AND doses.status = 'taken'
   AND doses.treatment_name IS NULL;
 
+-- Проставляем явный флаг снимка для всех уже принятых и отвязанных доз,
+-- чтобы правка treatments (в т.ч. заполнение ранее пустых полей) не меняла историю.
+UPDATE doses
+SET snapshot_at = COALESCE(taken_at, created_at)
+WHERE (status = 'taken' OR treatment_id IS NULL)
+  AND snapshot_at IS NULL;
+
+-- Зачищаем возможные дубликаты слотов расписания перед созданием уникального индекса:
+-- приоритет отдаём taken > reminded > missed > skipped > planned, далее минимальному id.
+DELETE FROM doses
+WHERE id IN (
+    SELECT id FROM (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY treatment_id, COALESCE(original_due_at, due_at)
+                   ORDER BY
+                       CASE status
+                           WHEN 'taken' THEN 0
+                           WHEN 'reminded' THEN 1
+                           WHEN 'missed' THEN 2
+                           WHEN 'skipped' THEN 3
+                           ELSE 4
+                       END,
+                       id ASC
+               ) AS rn
+        FROM doses
+        WHERE treatment_id IS NOT NULL AND NOT unscheduled
+    ) dup
+    WHERE dup.rn > 1
+);
+
 -- В старых БД (из Python-версии) у created_at не было DEFAULT — приложение
 -- проставляло время само. Rust-API вставляет строки без created_at, поэтому
 -- идемпотентно проставляем DEFAULT now(), чтобы INSERT не падал на NOT NULL.
@@ -206,9 +302,13 @@ ALTER TABLE family_members ALTER COLUMN created_at SET DEFAULT now();
 ALTER TABLE treatments     ALTER COLUMN created_at SET DEFAULT now();
 ALTER TABLE doses          ALTER COLUMN created_at SET DEFAULT now();
 
-CREATE INDEX        IF NOT EXISTS ix_doses_due_at  ON doses (due_at);
-CREATE INDEX        IF NOT EXISTS ix_doses_status  ON doses (status);
-CREATE UNIQUE INDEX IF NOT EXISTS ix_doses_api_key ON doses (api_key);
+CREATE INDEX        IF NOT EXISTS ix_doses_due_at       ON doses (due_at);
+CREATE INDEX        IF NOT EXISTS ix_doses_status       ON doses (status);
+CREATE INDEX        IF NOT EXISTS ix_doses_treatment_id ON doses (treatment_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_doses_api_key      ON doses (api_key);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_doses_treatment_slot
+    ON doses (treatment_id, COALESCE(original_due_at, due_at))
+    WHERE treatment_id IS NOT NULL AND NOT unscheduled;
 
 -- Глобальные операционные настройки приложения. Одна строка (id = 1):
 -- тайминги эскалации, окно напоминаний и период шедулера правятся через API

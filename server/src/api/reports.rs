@@ -22,7 +22,8 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn report_csv(State(state): State<AppState>, Path(id): Path<i32>) -> AppResult<Response> {
-    let body = taken_csv_for_household(&state.pool, id).await?;
+    let tz = timezone(&state.settings.app_timezone);
+    let body = taken_csv_for_household(&state.pool, id, tz).await?;
     Ok((
         [
             (CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -47,7 +48,7 @@ async fn due(
     Query(q): Query<DueQuery>,
 ) -> AppResult<Json<Vec<DoseView>>> {
     let tz = timezone(&state.settings.app_timezone);
-    ensure_future_doses(&state.pool, tz, 370).await?;
+    ensure_future_doses(&state.pool, tz, 370, Some(id)).await?;
     let lookahead = Duration::hours(q.lookahead_hours.unwrap_or(24));
     let details = get_due_for_household(&state.pool, id, lookahead).await?;
     Ok(Json(details.iter().map(DoseView::from_detail).collect()))

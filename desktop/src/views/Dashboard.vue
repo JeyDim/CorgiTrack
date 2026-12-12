@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import {
+  AlertCircle,
   Bone,
   CalendarClock,
   CalendarPlus,
@@ -37,8 +38,17 @@ const actingMember = ref<number | null>(null);
 const busyId = ref<number | null>(null);
 const postponeTarget = ref<DoseView | null>(null);
 const showAddDose = ref(false);
+const nowMs = ref(Date.now());
 
 const hasHousehold = computed(() => settings.householdId != null);
+
+function isPending(d: DoseView): boolean {
+  return d.status === "planned" || d.status === "reminded";
+}
+
+function isOverdue(d: DoseView): boolean {
+  return isPending(d) && new Date(d.due_at).getTime() < nowMs.value;
+}
 
 interface DayGroup {
   key: string;
@@ -59,13 +69,14 @@ const groups = computed<DayGroup[]>(() => {
 });
 
 const pendingCount = computed(
-  () => doses.value.filter((d) => d.status !== "taken").length,
+  () => doses.value.filter(isPending).length,
 );
 
 async function reload() {
   if (settings.householdId == null) return;
   loading.value = true;
   try {
+    nowMs.value = Date.now();
     doses.value = await settings
       .api()
       .getDue(settings.householdId, lookahead.value);
@@ -118,6 +129,13 @@ onMounted(() => {
   loadMembers();
 });
 watch(lookahead, reload);
+watch(
+  () => settings.householdId,
+  () => {
+    reload();
+    loadMembers();
+  },
+);
 </script>
 
 <template>
@@ -168,9 +186,11 @@ watch(lookahead, reload);
         </button>
 
         <button
+          type="button"
           class="btn btn-ghost btn-sm"
           :disabled="loading"
           title="Обновить"
+          aria-label="Обновить список доз"
           @click="reload"
         >
           <RefreshCw :size="16" />
@@ -219,14 +239,19 @@ watch(lookahead, reload);
             v-for="d in g.items"
             :key="d.id"
             class="dose card"
-            :class="{ done: d.status === 'taken' }"
+            :class="{ done: !isPending(d), overdue: isOverdue(d) }"
           >
-            <div class="time">{{ formatTime(d.due_at) }}</div>
+            <div class="time" :class="{ 'time-overdue': isOverdue(d) }">
+              {{ formatTime(d.due_at) }}
+            </div>
 
             <div class="dose-main">
               <div class="dose-title">
                 <strong>{{ d.treatment_name }}</strong>
                 <span class="dog">· {{ d.dog_name }}</span>
+                <span v-if="isOverdue(d)" class="overdue-pill">
+                  <AlertCircle :size="12" /> просрочено
+                </span>
               </div>
               <div class="dose-meta">
                 <span v-if="d.dose_label" class="chip">{{ d.dose_label }}</span>
@@ -246,8 +271,9 @@ watch(lookahead, reload);
 
             <div class="dose-side">
               <StatusBadge :status="d.status" />
-              <div v-if="d.status !== 'taken'" class="dose-actions">
+              <div v-if="isPending(d)" class="dose-actions">
                 <button
+                  type="button"
                   class="btn btn-ok btn-sm"
                   :disabled="busyId === d.id"
                   @click="mark(d, 'taken')"
@@ -255,6 +281,7 @@ watch(lookahead, reload);
                   Принято
                 </button>
                 <button
+                  type="button"
                   class="btn btn-sm"
                   :disabled="busyId === d.id"
                   title="Отложить на другую дату"
@@ -263,6 +290,7 @@ watch(lookahead, reload);
                   <CalendarClock :size="14" /> Отложить
                 </button>
                 <button
+                  type="button"
                   class="btn btn-danger-soft btn-sm"
                   :disabled="busyId === d.id"
                   @click="mark(d, 'skipped')"
@@ -270,7 +298,7 @@ watch(lookahead, reload);
                   Пропустить
                 </button>
               </div>
-              <span v-else-if="d.taken_at" class="muted small">
+              <span v-else-if="d.status === 'taken' && d.taken_at" class="muted small">
                 в {{ formatTime(d.taken_at) }}
               </span>
             </div>
@@ -340,7 +368,7 @@ watch(lookahead, reload);
   transition: all 0.14s ease;
 }
 .seg.on {
-  background: linear-gradient(135deg, var(--corgi), var(--corgi-deep));
+  background: linear-gradient(135deg, var(--corgi-deep), var(--corgi-btn));
   color: #fff;
   box-shadow: var(--shadow-sm);
 }
@@ -411,6 +439,10 @@ watch(lookahead, reload);
 .dose.done {
   opacity: 0.72;
 }
+.dose.overdue {
+  border-left: 4px solid var(--danger);
+  background: linear-gradient(90deg, rgba(199, 107, 90, 0.06), var(--surface) 28%);
+}
 .time {
   font-family: var(--font-display);
   font-weight: 600;
@@ -418,9 +450,29 @@ watch(lookahead, reload);
   color: var(--corgi-deep);
   min-width: 56px;
 }
+.time.time-overdue {
+  color: var(--danger);
+}
 .dose-main {
   flex: 1;
   min-width: 0;
+}
+.dose-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.overdue-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #8a3a2c;
+  background: var(--danger-bg);
+  padding: 0.08rem 0.5rem;
+  border-radius: var(--r-pill);
 }
 .dose-title strong {
   font-size: 1rem;

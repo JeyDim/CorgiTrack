@@ -11,9 +11,10 @@ use url::Url;
 use crate::models::{AppSettings, DoseDetail, DoseStatus, FamilyMember};
 use crate::services::reports::taken_csv_for_household;
 use crate::services::schedules::{
-    advance_escalation, ensure_future_doses, get_dose_detail, get_due_for_household,
-    get_household_for_telegram, get_reminded_doses, mark_missed, mark_ready_to_remind, mark_taken,
-    next_escalation_action, ordered_notify_members, postpone_dose, postponed_due, EscalationAction,
+    advance_escalation, auto_resume_due_treatments, ensure_future_doses, get_dose_detail,
+    get_due_for_household, get_household_for_telegram, get_ready_to_remind, get_reminded_doses,
+    mark_dose_reminded, mark_missed, mark_taken, next_escalation_action, ordered_notify_members,
+    postpone_dose, postponed_due, AutoResumedTreatment, EscalationAction, MarkTakenResult,
 };
 use crate::services::settings as app_settings;
 use crate::state::AppState;
@@ -123,7 +124,7 @@ async fn command_impl(
                 bot.send_message(chat, not_linked()).await?;
                 return Ok(());
             };
-            ensure_future_doses(&state.pool, tz, 370).await?;
+            ensure_future_doses(&state.pool, tz, 370, Some(h.id)).await?;
             let doses = get_due_for_household(&state.pool, h.id, Duration::days(1)).await?;
             let mut req = bot.send_message(chat, render_due_list(&doses, tz));
             if let Some(kb) = due_keyboard(&doses) {
@@ -149,7 +150,7 @@ async fn command_impl(
                 bot.send_message(chat, not_linked()).await?;
                 return Ok(());
             };
-            let content = taken_csv_for_household(&state.pool, h.id).await?;
+            let content = taken_csv_for_household(&state.pool, h.id, tz).await?;
             bot.send_document(
                 chat,
                 InputFile::memory(content).file_name("corgitrack-prinyatye-dozy.csv"),
@@ -192,25 +193,29 @@ async fn taken_callback(
 ) -> anyhow::Result<()> {
     let user_id = q.from.id.0 as i64;
 
-    let dose = mark_taken(&state.pool, dose_id, user_id, None).await?;
-    if dose.is_none() {
-        bot.answer_callback_query(q.id.clone())
-            .text("Доза не найдена")
-            .show_alert(true)
-            .await?;
-        return Ok(());
-    }
-
-    bot.answer_callback_query(q.id.clone())
-        .text("Отмечено как принято")
-        .await?;
-    if let Some(message) = q.message.as_ref() {
-        bot.edit_message_text(
-            message.chat().id,
-            message.id(),
-            "Отмечено как принято. Напоминания для семьи закрыты.",
-        )
-        .await?;
+    match mark_taken(&state.pool, dose_id, user_id, None).await? {
+        MarkTakenResult::Marked(_) => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Отмечено как принято")
+                .await?;
+            if let Some(message) = q.message.as_ref() {
+                bot.edit_message_text(
+                    message.chat().id,
+                    message.id(),
+                    "Отмечено как принято. Напоминания для семьи закрыты.",
+                )
+                .await?;
+            }
+        }
+        MarkTakenResult::AlreadyTaken(_) => {
+            return alert(bot, q, "Приём уже отмечен принятым").await;
+        }
+        MarkTakenResult::InactiveTreatment => {
+            return alert(bot, q, "Назначение выключено — приём отменён").await;
+        }
+        MarkTakenResult::NotFound => {
+            return alert(bot, q, "Доза не найдена").await;
+        }
     }
     Ok(())
 }
@@ -237,6 +242,9 @@ async fn postpone_callback(
     if d.dose.status == DoseStatus::Taken {
         return alert(bot, q, "Приём уже отмечен принятым").await;
     }
+    if d.treatment_active != Some(true) {
+        return alert(bot, q, "Назначение выключено — приём отменён").await;
+    }
     if d.dose.due_at.timestamp() != seen_due_ts {
         let text = format!("Приём уже перенесён на {}", local_time(d.dose.due_at, tz));
         return alert(bot, q, text).await;
@@ -245,7 +253,7 @@ async fn postpone_callback(
     let new_due = postponed_due(tz, d.dose.due_at, Utc::now(), POSTPONE_DAYS);
     let updated = postpone_dose(&state.pool, dose_id, new_due, None, Some(d.dose.due_at)).await?;
     if updated.is_none() {
-        // Пока читали дозу, её успели отметить или перенести по другому сообщению.
+        // Пока читали дозу, её успели отметить, отменить или перенести по другому сообщению.
         return alert(bot, q, "Приём уже изменён — проверьте /today").await;
     }
 
@@ -353,30 +361,61 @@ async fn notify_due(
     tz: Tz,
     settings: &AppSettings,
 ) -> anyhow::Result<()> {
-    ensure_future_doses(&state.pool, tz, 370).await?;
-
-    // Шаг 1: новые наступившие дозы — первое напоминание только первому по эскалации.
-    let ready =
-        mark_ready_to_remind(&state.pool, settings.reminder_lookahead_minutes as i64).await?;
-    for d in &ready {
-        // Активные дозы всегда привязаны к живому назначению и семье; None не ждём.
-        let Some(household_id) = d.household_id else {
-            continue;
-        };
-        let members = ordered_notify_members(&state.pool, household_id).await?;
-        if let Some(primary) = members.first() {
-            send_member_message(bot, primary, d, "Напоминание", tz).await?;
+    // Шаг 0: авто-возобновление сезонных лечений по наступившей дате `resume_at`.
+    let resumed = auto_resume_due_treatments(&state.pool, tz, 370, None).await?;
+    for item in &resumed {
+        if let Err(err) = notify_auto_resumed(bot, state, item, tz).await {
+            tracing::error!(
+                treatment_id = item.treatment.id,
+                error = %err,
+                "не удалось уведомить семью об авто-возобновлении лечения"
+            );
         }
     }
 
-    // Шаг 2: уже отправленные напоминания — продвигаем эскалацию по таймингу.
+    ensure_future_doses(&state.pool, tz, 370, None).await?;
+
+    // Шаг 1: новые наступившие дозы — сначала отправляем первое напоминание,
+    // и только после успешной доставки переводим дозу в `reminded` (per-dose изоляция).
+    let ready =
+        get_ready_to_remind(&state.pool, settings.reminder_lookahead_minutes as i64).await?;
+    for d in &ready {
+        let Some(household_id) = d.household_id else {
+            continue;
+        };
+        let members = match ordered_notify_members(&state.pool, household_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::error!(dose_id = d.dose.id, error = %err, "ошибка выборки семьи для напоминания");
+                continue;
+            }
+        };
+        let Some(primary) = members.first() else {
+            continue;
+        };
+        if let Err(err) = send_member_message(bot, primary, d, "Напоминание", tz).await {
+            tracing::error!(dose_id = d.dose.id, error = %err, "не удалось отправить первое напоминание");
+            continue;
+        }
+        if let Err(err) = mark_dose_reminded(&state.pool, d.dose.id, Utc::now()).await {
+            tracing::error!(dose_id = d.dose.id, error = %err, "не удалось перевести дозу в reminded");
+        }
+    }
+
+    // Шаг 2: уже отправленные напоминания — продвигаем эскалацию по таймингу (с изоляцией per-dose).
     let reminded = get_reminded_doses(&state.pool).await?;
     let now = Utc::now();
     for d in &reminded {
         let Some(household_id) = d.household_id else {
             continue;
         };
-        let members = ordered_notify_members(&state.pool, household_id).await?;
+        let members = match ordered_notify_members(&state.pool, household_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::error!(dose_id = d.dose.id, error = %err, "ошибка выборки семьи для эскалации");
+                continue;
+            }
+        };
         let action = next_escalation_action(
             d.dose.escalation_level,
             d.dose.last_escalated_at,
@@ -396,15 +435,57 @@ async fn notify_due(
                 } else {
                     "Эскалация: предыдущий не ответил"
                 };
-                send_member_message(bot, &members[member_index], d, prefix, tz).await?;
-                advance_escalation(&state.pool, d.dose.id, next_level).await?;
+                if let Err(err) =
+                    send_member_message(bot, &members[member_index], d, prefix, tz).await
+                {
+                    tracing::error!(dose_id = d.dose.id, error = %err, "ошибка отправки эскалации");
+                    continue;
+                }
+                if let Err(err) = advance_escalation(&state.pool, d.dose.id, next_level).await {
+                    tracing::error!(dose_id = d.dose.id, error = %err, "ошибка обновления уровня эскалации");
+                }
             }
             EscalationAction::Missed => {
-                mark_missed(&state.pool, d.dose.id).await?;
+                if let Err(err) = mark_missed(&state.pool, d.dose.id).await {
+                    tracing::error!(dose_id = d.dose.id, error = %err, "ошибка перевода дозы в missed");
+                    continue;
+                }
                 if let Some(primary) = members.first() {
                     let _ = send_member_message(bot, primary, d, "Пропущенная доза", tz).await;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Уведомить семью об автоматическом возобновлении сезонного лечения.
+async fn notify_auto_resumed(
+    bot: &Bot,
+    state: &AppState,
+    item: &AutoResumedTreatment,
+    tz: Tz,
+) -> anyhow::Result<()> {
+    let members = ordered_notify_members(&state.pool, item.household_id).await?;
+    let next_text = item
+        .next_due_at
+        .map(|dt| format!("Ближайший приём: {}.", local_time(dt, tz)))
+        .unwrap_or_else(|| "Расписание обновлено.".to_string());
+    let text = format!(
+        "Сезонное лечение автоматически возобновлено: {} — {}.\n{}",
+        item.dog_name, item.treatment.name, next_text
+    );
+    for member in &members {
+        let Some(tid) = member.telegram_user_id else {
+            continue;
+        };
+        if let Err(err) = bot.send_message(ChatId(tid), &text).await {
+            tracing::error!(
+                treatment_id = item.treatment.id,
+                member_id = member.id,
+                error = %err,
+                "не удалось отправить уведомление об авто-возобновлении"
+            );
         }
     }
     Ok(())

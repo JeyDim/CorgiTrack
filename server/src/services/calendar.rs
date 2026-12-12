@@ -3,7 +3,7 @@ use chrono_tz::Tz;
 use icalendar::{Calendar, Component, Event, EventLike};
 use sqlx::PgPool;
 
-use crate::models::{DoseDetail, Household};
+use crate::models::{DoseDetail, DoseStatus, Household};
 use crate::services::schedules::{ensure_future_doses, row_to_detail, DETAIL_SELECT};
 use crate::util::generate_api_key;
 
@@ -23,11 +23,21 @@ pub async fn build_ical(
         return Ok(None);
     };
 
-    ensure_future_doses(pool, tz, 370).await?;
+    ensure_future_doses(pool, tz, 370, Some(household.id)).await?;
 
     let since = Utc::now() - Duration::days(30);
-    let sql =
-        format!("{DETAIL_SELECT} WHERE g.household_id = $1 AND d.due_at >= $2 ORDER BY d.due_at");
+    // В календарь попадают только актуальные planned/reminded дозы активных лечений
+    // и принятые (taken) дозы за последние 30 дней. Выключенные, missed и skipped исключены.
+    let sql = format!(
+        "{DETAIL_SELECT} \
+         WHERE COALESCE(g.household_id, d.household_id) = $1 \
+           AND d.due_at >= $2 \
+           AND ( \
+               (t.active = TRUE AND d.status IN ('planned', 'reminded')) \
+               OR d.status = 'taken' \
+           ) \
+         ORDER BY d.due_at"
+    );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(household.id)
         .bind(since)
@@ -35,17 +45,27 @@ pub async fn build_ical(
         .await?;
     let mut details: Vec<DoseDetail> = rows.iter().map(row_to_detail).collect::<Result<_, _>>()?;
 
-    // Бэкфилл api_key для старых доз без ключа.
+    // Батчевый бэкфилл api_key для старых активных доз без ключа.
+    let mut missing_ids = Vec::new();
+    let mut missing_keys = Vec::new();
     for d in &mut details {
-        if d.dose.api_key.is_none() {
+        if d.dose.status != DoseStatus::Taken && d.dose.api_key.is_none() {
             let key = generate_api_key();
-            sqlx::query("UPDATE doses SET api_key = $2 WHERE id = $1")
-                .bind(d.dose.id)
-                .bind(&key)
-                .execute(pool)
-                .await?;
+            missing_ids.push(d.dose.id);
+            missing_keys.push(key.clone());
             d.dose.api_key = Some(key);
         }
+    }
+    if !missing_ids.is_empty() {
+        sqlx::query(
+            "UPDATE doses AS d SET api_key = v.key \
+             FROM UNNEST($1::int[], $2::varchar[]) AS v(id, key) \
+             WHERE d.id = v.id AND d.api_key IS NULL",
+        )
+        .bind(&missing_ids)
+        .bind(&missing_keys)
+        .execute(pool)
+        .await?;
     }
 
     let mut cal = Calendar::new();
@@ -54,7 +74,8 @@ pub async fn build_ical(
     for d in &details {
         let start = d.dose.due_at;
         let end = start + Duration::minutes(15);
-        let event = Event::new()
+        let mut event = Event::new();
+        event
             .uid(&format!("dose-{}@corgitrack", d.dose.id))
             .summary(&format!(
                 "{}: {}",
@@ -64,10 +85,16 @@ pub async fn build_ical(
             .starts(start)
             .ends(end)
             .description(&event_description(public_base_url, d))
-            .add_property("URL", mark_taken_url(public_base_url, d.dose.id, key_of(d)))
             .add_property("STATUS", "CONFIRMED")
-            .done();
-        cal.push(event);
+            .add_property("SEQUENCE", d.dose.sequence.to_string())
+            .add_property(
+                "LAST-MODIFIED",
+                d.dose.updated_at.format("%Y%m%dT%H%M%SZ").to_string(),
+            );
+        if d.dose.status != DoseStatus::Taken {
+            event.add_property("URL", mark_taken_url(public_base_url, d.dose.id, key_of(d)));
+        }
+        cal.push(event.done());
     }
 
     Ok(Some(cal.to_string().into_bytes()))
@@ -87,7 +114,7 @@ pub fn mark_taken_url(public_base_url: &str, dose_id: i32, api_key: &str) -> Str
     )
 }
 
-/// Текст описания события календаря.
+/// Текст описания события календаря. Для уже принятых доз ссылку «Отметить прием» не добавляем.
 pub fn event_description(public_base_url: &str, d: &DoseDetail) -> String {
     let mut parts = vec![format!("Статус: {}", d.dose.status.label())];
     if let Some(cycle_days) = d.cycle_days {
@@ -99,10 +126,12 @@ pub fn event_description(public_base_url: &str, d: &DoseDetail) -> String {
     if let Some(instructions) = &d.instructions {
         parts.push(instructions.clone());
     }
-    parts.push(format!(
-        "Отметить прием: {}",
-        mark_taken_url(public_base_url, d.dose.id, key_of(d))
-    ));
-    parts.push("Также можно подтвердить прием в Telegram-боте.".to_string());
+    if d.dose.status != DoseStatus::Taken {
+        parts.push(format!(
+            "Отметить прием: {}",
+            mark_taken_url(public_base_url, d.dose.id, key_of(d))
+        ));
+        parts.push("Также можно подтвердить прием в Telegram-боте.".to_string());
+    }
     parts.join("\n")
 }

@@ -4,7 +4,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
-use crate::models::AppSettings;
+use crate::models::AppSettingsView;
 use crate::services::settings::{self, SettingsPatch};
 use crate::state::AppState;
 
@@ -20,14 +20,17 @@ pub struct UpdateSettings {
     pub scheduler_tick_seconds: Option<i32>,
 }
 
-async fn get_settings(State(state): State<AppState>) -> AppResult<Json<AppSettings>> {
-    Ok(Json(settings::get(&state.pool).await?))
+async fn get_settings(State(state): State<AppState>) -> AppResult<Json<AppSettingsView>> {
+    Ok(Json(AppSettingsView {
+        settings: settings::get(&state.pool).await?,
+        app_timezone: state.settings.app_timezone.clone(),
+    }))
 }
 
 async fn update_settings(
     State(state): State<AppState>,
     Json(body): Json<UpdateSettings>,
-) -> AppResult<Json<AppSettings>> {
+) -> AppResult<Json<AppSettingsView>> {
     // Минимальные адекватные значения, чтобы шедулер не «крутился» вхолостую.
     check_min(
         "escalation_first_delay_minutes",
@@ -53,7 +56,10 @@ async fn update_settings(
             "не передано ни одного поля для обновления".to_string(),
         ));
     }
-    Ok(Json(settings::update(&state.pool, patch).await?))
+    Ok(Json(AppSettingsView {
+        settings: settings::update(&state.pool, patch).await?,
+        app_timezone: state.settings.app_timezone.clone(),
+    }))
 }
 
 fn check_min(field: &str, value: Option<i32>, min: i32) -> AppResult<()> {

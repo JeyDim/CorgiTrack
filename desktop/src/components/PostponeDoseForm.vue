@@ -72,7 +72,7 @@ async function submit() {
 
 <template>
   <ModalDialog title="Отложить приём" :icon="CalendarClock" @close="emit('close')">
-    <div class="form">
+    <form id="postpone-dose-form" class="form" @submit.prevent="submit">
       <div class="dose-info">
         <div>
           <strong>{{ dose.treatment_name }}</strong>
@@ -120,11 +120,18 @@ async function submit() {
           placeholder="Напр. Собака приболела — перенесли по совету врача"
         />
       </div>
-    </div>
+    </form>
 
     <template #footer>
-      <button class="btn btn-ghost" @click="emit('close')">Отмена</button>
-      <button class="btn btn-primary" :disabled="saving" @click="submit">
+      <button type="button" class="btn btn-ghost" @click="emit('close')">
+        Отмена
+      </button>
+      <button
+        type="submit"
+        form="postpone-dose-form"
+        class="btn btn-primary"
+        :disabled="saving"
+      >
         {{ saving ? "Переношу…" : "Отложить" }}
       </button>
     </template>
